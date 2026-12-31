@@ -10,23 +10,29 @@ import asyncio
 from collections import deque
 from contextlib import asynccontextmanager
 import json
+import os
 from pathlib import Path
 import sys
 import time
 from typing import Optional
+import webbrowser
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from google import genai
+from google.genai import types
 from pydantic import BaseModel
 
 from app.audio_manager import AudioManager
 from app.config import (
+    DEFAULT_MODEL_ID,
     SUPPORTED_LANGUAGES,
     clear_transcripts,
     get_api_key,
     load_config,
     load_transcripts,
+    normalize_model_id,
     save_config,
     save_transcripts,
 )
@@ -194,6 +200,7 @@ class ConfigUpdate(BaseModel):
     api_key: Optional[str] = None
     model_id: Optional[str] = None
     mode: Optional[str] = None
+    echo_target_language: Optional[bool] = None
     outgoing: Optional[ChannelConfigUpdate] = None
     incoming: Optional[ChannelConfigUpdate] = None
     target_language: Optional[str] = None
@@ -205,6 +212,22 @@ class ConfigUpdate(BaseModel):
 
 class TestAudioRequest(BaseModel):
     device_index: Optional[int] = None
+
+
+class TestConnectionRequest(BaseModel):
+    api_key: Optional[str] = None
+    model_id: Optional[str] = None
+
+
+class OpenExternalRequest(BaseModel):
+    target: str
+
+
+_EXTERNAL_URLS = {
+    "vb_cable": "https://vb-audio.com/Cable/index.htm",
+    "hifi_cable": "https://vb-audio.com/Cable/index.htm#DownloadASIOBridge",
+    "ai_studio": "https://aistudio.google.com/",
+}
 
 
 # ── WebSocket Broadcast ──────────────────────────────────────────────
@@ -255,8 +278,27 @@ async def get_devices():
             "default_input": audio_mgr.get_default_input_index(),
             "default_output": audio_mgr.get_default_output_index(),
             "suggested": audio_mgr.get_suggested_devices(inputs, outputs),
+            "diagnostics": audio_mgr.get_device_diagnostics(inputs, outputs),
         }
     return await loop.run_in_executor(None, _fetch)
+
+
+@app.post("/api/open-external")
+async def open_external(req: OpenExternalRequest):
+    """Open an allowlisted driver download page, AI Studio, or Windows Volume Mixer."""
+    target = (req.target or "").strip()
+    if target in _EXTERNAL_URLS:
+        webbrowser.open(_EXTERNAL_URLS[target])
+        return {"status": "ok", "target": target}
+    if target == "windows_volume_mixer":
+        if sys.platform != "win32":
+            return {"status": "error", "detail": "Windows Volume Mixer is only available on Windows."}
+        try:
+            os.startfile("ms-settings:apps-volume")
+            return {"status": "ok", "target": target}
+        except Exception as e:
+            return {"status": "error", "detail": str(e)}
+    raise HTTPException(status_code=400, detail="Unsupported target")
 
 
 @app.post("/api/audio/test-output")
@@ -296,9 +338,11 @@ async def update_config(update: ConfigUpdate):
     if update.api_key is not None:
         config["api_key"] = update.api_key
     if update.model_id is not None:
-        config["model_id"] = update.model_id
+        config["model_id"] = normalize_model_id(update.model_id)
     if update.mode is not None:
         config["mode"] = update.mode
+    if update.echo_target_language is not None:
+        config["echo_target_language"] = bool(update.echo_target_language)
 
     if update.outgoing is not None:
         for field, value in update.outgoing.model_dump(exclude_none=True).items():
@@ -339,6 +383,44 @@ async def get_languages():
     return {"languages": SUPPORTED_LANGUAGES}
 
 
+@app.post("/api/test-connection")
+async def test_connection(req: TestConnectionRequest = None):
+    """Verify API key and Gemini Live WebSocket handshake with the active translation model."""
+    config = load_config()
+    provided_key = (req.api_key or "").strip() if req else ""
+    api_key = provided_key or get_api_key(config).strip()
+    if not api_key:
+        return {"status": "error", "detail": "No Gemini API key configured."}
+
+    model_id = normalize_model_id(
+        (req.model_id if req and req.model_id else None) or config.get("model_id", DEFAULT_MODEL_ID)
+    )
+    start = time.monotonic()
+    try:
+        client = genai.Client(api_key=api_key)
+        live_config = types.LiveConnectConfig(
+            response_modalities=["AUDIO"],
+            translation_config=types.TranslationConfig(
+                target_language_code="en",
+                echo_target_language=False,
+            ),
+            input_audio_transcription=types.AudioTranscriptionConfig(),
+            output_audio_transcription=types.AudioTranscriptionConfig(),
+        )
+
+        async def _handshake():
+            async with client.aio.live.connect(model=model_id, config=live_config):
+                pass
+
+        await asyncio.wait_for(_handshake(), timeout=10.0)
+        latency_ms = int((time.monotonic() - start) * 1000)
+        return {"status": "ok", "model_id": model_id, "latency_ms": latency_ms}
+    except asyncio.TimeoutError:
+        return {"status": "error", "detail": "WebSocket handshake timed out after 10s."}
+    except Exception as e:
+        return {"status": "error", "detail": str(e)}
+
+
 @app.get("/api/status")
 async def get_status():
     """Return current session status."""
@@ -355,6 +437,7 @@ async def get_status():
             ch: {
                 "streaming": t is not None and t.is_running,
                 "elapsed": t.elapsed_seconds if t else 0,
+                "state": t.state if t else "stopped",
             }
             for ch, t in translators.items()
         },
@@ -433,11 +516,12 @@ def _start_channel(config: dict, channel: str, api_key: str):
     # Instantiate translator first (sets is_running=True immediately to prevent idle monitor race)
     translator = GeminiLiveTranslator(
         api_key=api_key,
-        model_id=config.get("model_id", "gemini-3.5-live-translate-preview"),
+        model_id=normalize_model_id(config.get("model_id", DEFAULT_MODEL_ID)),
         target_language=ch_config.get("target_language", "en"),
         rate_in=rate_in,
-        echo_target_language=config.get("echo_target_language", True),
+        echo_target_language=bool(config.get("echo_target_language", False)),
         channel_id=channel,
+        enable_silence_gating=(channel == "incoming"),
     )
     translators[channel] = translator
 
@@ -465,12 +549,16 @@ def _start_channel(config: dict, channel: str, api_key: str):
         transcript_log.append(entry)
         broadcast_sync("output_transcript", {"channel": channel, "text": text, "time": now})
 
+    def on_turn_complete(channel: str = channel):
+        broadcast_sync("turn_complete", {"channel": channel})
+
     def on_status(state: str, detail: str, channel: str = channel):
         broadcast_sync("status", {"channel": channel, "state": state, "detail": detail})
 
     translator.on_output_audio = on_output_audio
     translator.on_input_transcript = on_input_transcript
     translator.on_output_transcript = on_output_transcript
+    translator.on_turn_complete = on_turn_complete
     translator.on_status = on_status
 
     def read_and_meter(ch=channel):
@@ -593,13 +681,19 @@ async def websocket_endpoint(ws: WebSocket):
     await ws.accept()
     ws_clients.add(ws)
     try:
-        any_streaming = any(t is not None and t.is_running for t in translators.values())
+        active_translators = [t for t in translators.values() if t is not None and t.is_running]
+        if not active_translators:
+            ws_state = "stopped"
+        elif all(t.state == "standby" for t in active_translators):
+            ws_state = "standby"
+        else:
+            ws_state = "connected"
         config = load_config()
         await ws.send_text(json.dumps({
             "event": "status",
             "data": {
                 "channel": "all",
-                "state": "connected" if any_streaming else "stopped",
+                "state": ws_state,
                 "detail": "WebSocket connected",
                 "mode": config.get("mode", "bidirectional"),
             },

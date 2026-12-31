@@ -30,6 +30,8 @@
   const metricSession = $('#metricSession');
   const btnStartStop = $('#btnStartStop');
   const btnSettings = $('#btnSettings');
+  const btnToggleSetupGuide = $('#btnToggleSetupGuide');
+  const setupGuide = $('#setupGuide');
   const transcriptFeed = $('#transcriptFeed');
   const searchInput = $('#searchTranscripts');
   const autoScroll = $('#autoScroll');
@@ -41,6 +43,8 @@
   const btnToggleKey = $('#btnToggleKey');
   const btnResetKey = $('#btnResetKey');
   const apiKeyStatus = $('#apiKeyStatus');
+  const modelInput = $('#modelInput');
+  const echoTargetLanguageInput = $('#echoTargetLanguageInput');
   const btnTestConnection = $('#btnTestConnection');
   const btnDiscardSettings = $('#btnDiscardSettings');
   const btnSaveSettings = $('#btnSaveSettings');
@@ -84,7 +88,15 @@
   let timerInterval = null;
   let languagesList = [];
   let currentMode = 'bidirectional';
+  let echoTargetLanguage = false;
+  let hasApiKey = false;
+  let setupGuideHiddenByUser = false;
   let suggestedDevices = {};
+  let deviceDiagnostics = {};
+
+  const DEFAULT_MODEL_ID = 'gemini-4-live-translate';
+  const SAME_LANGUAGE_FALLBACK_MS = 1600;
+  const channelStates = { outgoing: 'stopped', incoming: 'stopped' };
 
   // Searchable language combobox instances
   let outgoingLangSelect = null;
@@ -92,8 +104,22 @@
 
   // Per-channel transcript accumulators
   const channelState = {
-    outgoing: { currentText: '', currentOutputText: '', currentEntryEl: null },
-    incoming: { currentText: '', currentOutputText: '', currentEntryEl: null },
+    outgoing: {
+      currentText: '',
+      currentOutputText: '',
+      currentEntryEl: null,
+      sameLangTimer: null,
+      inSameLangPassThrough: false,
+      lastSourceLang: null,
+    },
+    incoming: {
+      currentText: '',
+      currentOutputText: '',
+      currentEntryEl: null,
+      sameLangTimer: null,
+      inSameLangPassThrough: false,
+      lastSourceLang: null,
+    },
   };
   let entryCount = 0;
 
@@ -340,6 +366,68 @@
     return found ? found.name : (code ? code.toUpperCase() : '');
   }
 
+  function normalizePrimaryLang(code) {
+    const raw = (code || '').trim().toLowerCase();
+    if (!raw || raw === 'auto') return null;
+    const primary = raw.split('-')[0].split('_')[0];
+    if (!primary || primary === 'auto') return null;
+    switch (primary) {
+      case 'iw': return 'he';
+      case 'in': return 'id';
+      case 'tl': return 'fil';
+      case 'nb':
+      case 'nn': return 'no';
+      case 'cmn':
+      case 'yue': return 'zh';
+      default: return primary;
+    }
+  }
+
+  function isSameLanguage(src, tgt) {
+    const s = normalizePrimaryLang(src);
+    const t = normalizePrimaryLang(tgt);
+    return Boolean(s && t && s === t);
+  }
+
+  function isKnownDifferentLanguage(src, tgt) {
+    const s = normalizePrimaryLang(src);
+    const t = normalizePrimaryLang(tgt);
+    return Boolean(s && t && s !== t);
+  }
+
+  const SENTENCE_TERMINATORS = new Set([
+    '.', '!', '?', '\u2026',
+    '\u1362', '\u1367', '\u1368',
+    '\u3002', '\uff01', '\uff1f',
+    '\u061f', '\u06d4',
+    '\u0964', '\u0965',
+    '\u0589', '\u104b',
+  ]);
+  const TRAILING_CLOSERS = new Set(['"', "'", '\u201d', '\u2019', '\u00bb', '\u300d', '\u300f', ')', ']', '}']);
+
+  function endsWithSentenceTerminator(text) {
+    if (!text) return false;
+    let idx = text.length - 1;
+    while (idx >= 0 && (/\s/.test(text[idx]) || TRAILING_CLOSERS.has(text[idx]))) {
+      idx--;
+    }
+    return idx >= 0 && SENTENCE_TERMINATORS.has(text[idx]);
+  }
+
+  function getTargetLanguageForChannel(channel) {
+    return channel === 'incoming'
+      ? (incomingLangSelect ? incomingLangSelect.getValue() || 'ru' : 'ru')
+      : (outgoingLangSelect ? outgoingLangSelect.getValue() || 'en' : 'en');
+  }
+
+  function cancelSameLangTimer(channel) {
+    const state = channelState[channel];
+    if (state && state.sameLangTimer) {
+      clearTimeout(state.sameLangTimer);
+      state.sameLangTimer = null;
+    }
+  }
+
   function escapeHtml(str) {
     if (!str) return '';
     return str
@@ -423,6 +511,362 @@
     );
   }
 
+  // ── Device Classification & Mode Auto-Configuration ────────────
+
+  function isStereoMixDevice(str) {
+    const s = (str || '').toLowerCase();
+    return s.includes('стерео микшер') || s.includes('stereo mix') || s.includes('stereo mixer');
+  }
+
+  function isCableDevice(str) {
+    const s = (str || '').toLowerCase();
+    return s.includes('cable') || s.includes('vb-audio');
+  }
+
+  function isHiFiCableDevice(str) {
+    const s = (str || '').toLowerCase();
+    return (s.includes('hi-fi') || s.includes('hifi')) && s.includes('cable');
+  }
+
+  function isVbCableDevice(str) {
+    return isCableDevice(str) && !isHiFiCableDevice(str);
+  }
+
+  function getSelectedOptionInfo(selectEl) {
+    if (!selectEl || selectEl.selectedIndex < 0 || !selectEl.options[selectEl.selectedIndex]) {
+      return { index: null, name: '' };
+    }
+    const opt = selectEl.options[selectEl.selectedIndex];
+    const parsed = parseInt(opt.value, 10);
+    return { index: Number.isNaN(parsed) ? null : parsed, name: (opt.textContent || '').trim() };
+  }
+
+  function selectOptionByIndex(selectEl, targetIndex) {
+    if (!selectEl || targetIndex == null) return false;
+    for (let i = 0; i < selectEl.options.length; i++) {
+      if (parseInt(selectEl.options[i].value, 10) === targetIndex) {
+        if (selectEl.selectedIndex === i) return false;
+        selectEl.selectedIndex = i;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function autoConfigureDevicesForMode(mode, { force = false, persist = true } = {}) {
+    const updates = {};
+
+    if (mode === 'outgoing' || mode === 'bidirectional') {
+      const curIn = getSelectedOptionInfo(outgoingInputDevice);
+      const curOut = getSelectedOptionInfo(outgoingOutputDevice);
+      let changedOut = false;
+
+      const needMicFix = force || curIn.index == null || isCableDevice(curIn.name) || isStereoMixDevice(curIn.name);
+      if (needMicFix && suggestedDevices.outgoing_input != null) {
+        if (selectOptionByIndex(outgoingInputDevice, suggestedDevices.outgoing_input)) {
+          changedOut = true;
+        }
+      }
+
+      const vbTarget = deviceDiagnostics.vb_cable_output_index ?? suggestedDevices.outgoing_output;
+      const canUseVb = deviceDiagnostics.has_vb_cable || force;
+      const needVbFix = force || curOut.index == null || !isVbCableDevice(curOut.name);
+      if (canUseVb && needVbFix && vbTarget != null) {
+        if (selectOptionByIndex(outgoingOutputDevice, vbTarget)) {
+          changedOut = true;
+        }
+      }
+
+      if (changedOut) {
+        const nextIn = getSelectedOptionInfo(outgoingInputDevice);
+        const nextOut = getSelectedOptionInfo(outgoingOutputDevice);
+        updates.outgoing = {
+          input_device_index: nextIn.index,
+          input_device_name: nextIn.name,
+          output_device_index: nextOut.index,
+          output_device_name: nextOut.name,
+        };
+      }
+    }
+
+    if (mode === 'incoming' || mode === 'bidirectional') {
+      const curIn = getSelectedOptionInfo(incomingInputDevice);
+      const curOut = getSelectedOptionInfo(incomingOutputDevice);
+      let changedInc = false;
+
+      const hifiTarget = deviceDiagnostics.hifi_cable_input_index ?? suggestedDevices.incoming_input;
+      const canUseHiFi = deviceDiagnostics.has_hifi_cable || force;
+      const needHiFiFix = force || curIn.index == null || !isHiFiCableDevice(curIn.name);
+      if (canUseHiFi && needHiFiFix && hifiTarget != null) {
+        if (selectOptionByIndex(incomingInputDevice, hifiTarget)) {
+          changedInc = true;
+        }
+      }
+
+      const needOutFix = force || curOut.index == null || isCableDevice(curOut.name) || isStereoMixDevice(curOut.name);
+      if (needOutFix && suggestedDevices.incoming_output != null) {
+        if (selectOptionByIndex(incomingOutputDevice, suggestedDevices.incoming_output)) {
+          changedInc = true;
+        }
+      }
+
+      if (changedInc) {
+        const nextIn = getSelectedOptionInfo(incomingInputDevice);
+        const nextOut = getSelectedOptionInfo(incomingOutputDevice);
+        updates.incoming = {
+          input_device_index: nextIn.index,
+          input_device_name: nextIn.name,
+          output_device_index: nextOut.index,
+          output_device_name: nextOut.name,
+        };
+      }
+    }
+
+    if (persist && (updates.outgoing || updates.incoming)) {
+      fetch(`${API}/config`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(updates),
+      }).catch(e => console.warn('Could not persist auto-configured devices:', e));
+    }
+
+    return Boolean(updates.outgoing || updates.incoming);
+  }
+
+  async function openExternalTarget(target) {
+    try {
+      await fetch(`${API}/open-external`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target }),
+      });
+    } catch (e) {
+      console.error('Failed to open external target:', e);
+    }
+  }
+
+  function evaluateSetupState() {
+    const mode = currentMode;
+    const usesOutgoing = mode === 'outgoing' || mode === 'bidirectional';
+    const usesIncoming = mode === 'incoming' || mode === 'bidirectional';
+
+    const outIn = getSelectedOptionInfo(outgoingInputDevice);
+    const outOut = getSelectedOptionInfo(outgoingOutputDevice);
+    const incIn = getSelectedOptionInfo(incomingInputDevice);
+    const incOut = getSelectedOptionInfo(incomingOutputDevice);
+
+    const hasVbCable = Boolean(deviceDiagnostics.has_vb_cable);
+    const hasHiFiCable = Boolean(deviceDiagnostics.has_hifi_cable);
+
+    const steps = [];
+    let hasBlockingIssue = false;
+    let hasFixableDeviceIssue = false;
+
+    // 1. API Key check
+    if (!hasApiKey) {
+      hasBlockingIssue = true;
+      steps.push({
+        kind: 'action',
+        icon: '!',
+        title: 'Add your Google Gemini API key',
+        detail: 'Required before live translation can start. Paste your key in Settings and click Test Connection.',
+        actions: [
+          { label: '⚙️ Open Settings', action: 'open_settings', primary: true },
+          { label: '🔑 Get Free API Key', action: 'open_external', target: 'ai_studio' },
+        ],
+      });
+    }
+
+    // 2. Missing virtual audio drivers
+    if (usesOutgoing && !hasVbCable) {
+      hasBlockingIssue = true;
+      steps.push({
+        kind: 'action',
+        icon: '!',
+        title: 'Install VB-CABLE driver (Outgoing audio)',
+        detail: 'Download VB-CABLE, run <code>VBCABLE_Setup_x64.exe</code> as administrator, restart Windows, then click Refresh Devices.',
+        actions: [
+          { label: '⬇ Download VB-CABLE', action: 'open_external', target: 'vb_cable', primary: true },
+          { label: '🔄 Refresh Devices', action: 'refresh_devices' },
+        ],
+      });
+    }
+
+    if (usesIncoming && !hasHiFiCable) {
+      hasBlockingIssue = true;
+      steps.push({
+        kind: 'action',
+        icon: '!',
+        title: 'Install Hi-Fi CABLE driver (Incoming audio)',
+        detail: 'Download Hi-Fi CABLE, run <code>HiFiCable_Setup_x64.exe</code> as administrator, restart Windows, then click Refresh Devices.',
+        actions: [
+          { label: '⬇ Download Hi-Fi CABLE', action: 'open_external', target: 'hifi_cable', primary: true },
+          { label: '🔄 Refresh Devices', action: 'refresh_devices' },
+        ],
+      });
+    }
+
+    // 3. Validate LiveSpeech Translator's own device selections
+    const deviceIssues = [];
+    if (usesOutgoing) {
+      if (!outIn.name || isCableDevice(outIn.name) || isStereoMixDevice(outIn.name)) {
+        deviceIssues.push('Outgoing Input should be your physical microphone (not a virtual cable or Stereo Mix).');
+      }
+      if (hasVbCable && !isVbCableDevice(outOut.name)) {
+        deviceIssues.push('Outgoing Output should be <code>CABLE Input (VB-Audio Virtual Cable)</code>.');
+      }
+    }
+    if (usesIncoming) {
+      if (hasHiFiCable && !isHiFiCableDevice(incIn.name)) {
+        deviceIssues.push('Incoming Input should be <code>HiFi Cable Output (VB-Audio Hi-Fi Cable)</code>.');
+      }
+      if (!incOut.name || isCableDevice(incOut.name) || isStereoMixDevice(incOut.name)) {
+        deviceIssues.push('Incoming Output should be your physical headphones or speakers (not a virtual cable).');
+      }
+    }
+
+    if (deviceIssues.length > 0) {
+      hasBlockingIssue = true;
+      hasFixableDeviceIssue = true;
+      steps.push({
+        kind: 'action',
+        icon: '!',
+        title: 'Fix audio device routing inside LiveSpeech Translator',
+        detail: deviceIssues.join('<br>'),
+        actions: [
+          { label: '⚡ Auto-Fix Devices', action: 'auto_fix', primary: true },
+        ],
+      });
+    } else if ((!usesOutgoing || hasVbCable) && (!usesIncoming || hasHiFiCable)) {
+      const summaryParts = [];
+      if (usesOutgoing) {
+        summaryParts.push(`Outgoing: <code>${escapeHtml(outIn.name || 'Mic')}</code> → <code>${escapeHtml(outOut.name || 'CABLE Input')}</code>`);
+      }
+      if (usesIncoming) {
+        summaryParts.push(`Incoming: <code>${escapeHtml(incIn.name || 'Hi-Fi Cable Output')}</code> → <code>${escapeHtml(incOut.name || 'Headphones')}</code>`);
+      }
+      steps.push({
+        kind: 'done',
+        icon: '✓',
+        title: 'LiveSpeech Translator devices are auto-configured',
+        detail: summaryParts.join('<br>'),
+        actions: [],
+      });
+    }
+
+    // 4. External app routing required from user (cannot be auto-configured)
+    if (mode === 'incoming') {
+      steps.push({
+        kind: 'external',
+        icon: '→',
+        title: 'Send your meeting app or browser audio to Hi-Fi Cable Input',
+        detail:
+          '<strong>Meeting apps (Zoom / Teams / Meet / Discord):</strong> set Speaker / Output to <code>HiFi Cable Input (VB-Audio Hi-Fi Cable)</code>.<br>' +
+          '<strong>Browsers (Chrome / Edge / Firefox):</strong> open Windows Volume Mixer and set the browser Output to <code>HiFi Cable Input (VB-Audio Hi-Fi Cable)</code>.',
+        actions: [
+          { label: '🔊 Open Volume Mixer', action: 'open_external', target: 'windows_volume_mixer', primary: true },
+        ],
+      });
+    } else if (mode === 'outgoing') {
+      steps.push({
+        kind: 'external',
+        icon: '→',
+        title: 'Select virtual microphone in your meeting or streaming app',
+        detail: 'In Zoom, Teams, Meet, Discord, or OBS, set <strong>Microphone</strong> to <code>CABLE Output (VB-Audio Virtual Cable)</code>.',
+        actions: [],
+      });
+    } else {
+      steps.push({
+        kind: 'external',
+        icon: '→',
+        title: 'Configure your meeting app (Zoom / Teams / Meet / Discord)',
+        detail:
+          'Set <strong>Microphone</strong> to <code>CABLE Output (VB-Audio Virtual Cable)</code> and ' +
+          '<strong>Speaker / Output</strong> to <code>HiFi Cable Input (VB-Audio Hi-Fi Cable)</code>.',
+        actions: [],
+      });
+    }
+
+    // 5. Final step: start streaming
+    steps.push({
+      kind: 'start',
+      icon: '▶',
+      title: hasBlockingIssue ? 'Then click Start Streaming' : 'Click Start Streaming to begin',
+      detail: 'Press <code>Start Streaming</code> (or <code>Space</code>) once the steps above are done.',
+      actions: [],
+    });
+
+    return { steps, hasBlockingIssue, hasFixableDeviceIssue };
+  }
+
+  function renderSetupGuide() {
+    if (!setupGuide || !transcriptFeed) return;
+
+    if (btnToggleSetupGuide) {
+      btnToggleSetupGuide.style.display = isStreaming ? 'none' : '';
+    }
+
+    if (isStreaming || setupGuideHiddenByUser) {
+      setupGuide.className = 'setup-guide hidden';
+      transcriptFeed.classList.remove('hidden');
+      updateScrollButtonsVisibility();
+      return;
+    }
+
+    const modeLabels = {
+      bidirectional: 'Bidirectional (Meeting Mode)',
+      outgoing: 'Outgoing Only',
+      incoming: 'Incoming Only',
+    };
+    const { steps, hasBlockingIssue } = evaluateSetupState();
+    const hasTranscriptEntries = Boolean(transcriptFeed.querySelector('.transcript-entry'));
+
+    const stepsHtml = steps.map((step, idx) => {
+      const actionsHtml = (step.actions || []).length > 0
+        ? `<div class="setup-step-actions">${step.actions.map(a =>
+            `<button class="btn-step-action${a.primary ? ' primary' : ''}" data-setup-action="${escapeHtml(a.action)}" data-setup-target="${escapeHtml(a.target || '')}">${escapeHtml(a.label)}</button>`
+          ).join('')}</div>`
+        : '';
+      const marker = step.kind === 'done' ? '✓' : step.kind === 'start' ? '▶' : String(idx + 1);
+      return `
+        <li class="setup-step step-${step.kind}">
+          <span class="setup-step-num">${marker}</span>
+          <div class="setup-step-body">
+            <div class="setup-step-title">${step.title}</div>
+            <div class="setup-step-detail">${step.detail}</div>
+            ${actionsHtml}
+          </div>
+        </li>
+      `;
+    }).join('');
+
+    const pillClass = hasBlockingIssue ? 'action' : 'ready';
+    const pillText = hasBlockingIssue ? 'Action required' : 'Ready to start';
+
+    setupGuide.innerHTML = `
+      <div class="setup-guide-header">
+        <div class="setup-guide-title-group">
+          <span class="setup-guide-title">Before You Start — ${escapeHtml(modeLabels[currentMode] || currentMode)}</span>
+          <span class="setup-pill ${pillClass}">${pillText}</span>
+        </div>
+        <div class="setup-guide-actions">
+          <button class="btn-step-action" data-setup-action="auto_fix">⚡ Auto-Configure</button>
+          <button class="btn-step-action" data-setup-action="hide_guide">Hide</button>
+        </div>
+      </div>
+      <ol class="setup-steps">${stepsHtml}</ol>
+    `;
+
+    if (hasTranscriptEntries) {
+      setupGuide.className = 'setup-guide compact-view';
+      transcriptFeed.classList.remove('hidden');
+    } else {
+      setupGuide.className = 'setup-guide full-view';
+      transcriptFeed.classList.add('hidden');
+    }
+    updateScrollButtonsVisibility();
+  }
+
   // ── Data Loaders ────────────────────────────────────────────────
 
   async function loadDevices() {
@@ -430,6 +874,7 @@
       const res = await fetch(`${API}/devices`);
       const data = await res.json();
       suggestedDevices = data.suggested || {};
+      deviceDiagnostics = data.diagnostics || {};
 
       const sortedInputs = [...(data.inputs || [])].sort((a, b) =>
         (a.name || '').localeCompare(b.name || '', undefined, { sensitivity: 'base', numeric: true })
@@ -484,15 +929,8 @@
   function selectDeviceBySavedConfig(selectEl, savedIndex, savedName, suggestedIndex, isMic = false) {
     if (!selectEl || selectEl.options.length === 0) return;
 
-    const isStereoMix = (str) => {
-      const s = (str || '').toLowerCase();
-      return s.includes('стерео микшер') || s.includes('stereo mix') || s.includes('stereo mixer');
-    };
-
-    const isCable = (str) => {
-      const s = (str || '').toLowerCase();
-      return s.includes('cable') || s.includes('vb-audio');
-    };
+    const isStereoMix = isStereoMixDevice;
+    const isCable = isCableDevice;
 
     // 1. Try to match by device name (resilient to USB plug/unplug index shifts)
     if (savedName && typeof savedName === 'string' && savedName.trim()) {
@@ -554,12 +992,13 @@
       const res = await fetch(`${API}/config`);
       const config = await res.json();
 
-      // Mode
-      if (config.mode) {
-        setMode(config.mode, false);
-      } else {
-        setMode('bidirectional', false);
-      }
+      // Mode & engine settings (apply mode UI after device selections are loaded)
+      const loadedMode = config.mode || 'bidirectional';
+      echoTargetLanguage = Boolean(config.echo_target_language);
+      if (echoTargetLanguageInput) echoTargetLanguageInput.checked = echoTargetLanguage;
+      const modelId = config.model_id || DEFAULT_MODEL_ID;
+      if (modelInput) modelInput.value = modelId;
+      if (metricModel) metricModel.textContent = `Model: ${modelId}`;
 
       // Outgoing channel
       const out = config.outgoing || {};
@@ -572,6 +1011,10 @@
       selectDeviceBySavedConfig(incomingInputDevice, inc.input_device_index, inc.input_device_name, suggestedDevices.incoming_input, false);
       selectDeviceBySavedConfig(incomingOutputDevice, inc.output_device_index, inc.output_device_name, suggestedDevices.incoming_output, false);
       if (inc.target_language && incomingLangSelect) incomingLangSelect.setValue(inc.target_language);
+
+      // Apply mode and ensure active channel devices match mode rules
+      hasApiKey = Boolean(config.has_api_key);
+      setMode(loadedMode, false);
 
       // Only if config was completely uninitialized (first run without any device config), save initial choices
       if (!out.input_device_name && !out.output_device_name && !inc.input_device_name && !inc.output_device_name) {
@@ -608,7 +1051,7 @@
       }
 
       // API key status
-      if (config.has_api_key) {
+      if (hasApiKey) {
         apiKeyInput.value = '';
         apiKeyInput.placeholder = config.api_key_masked || '••••••••';
         apiKeyStatus.textContent = 'API Key configured';
@@ -619,6 +1062,7 @@
         apiKeyStatus.textContent = '⚠️ No API Key set';
         apiKeyStatus.className = 'setting-hint invalid';
       }
+      renderSetupGuide();
     } catch (e) {
       console.error('Failed to load config:', e);
     }
@@ -646,6 +1090,13 @@
     if (btnTestOutgoing) {
       btnTestOutgoing.style.display = (mode === 'outgoing' ? '' : 'none');
     }
+
+    autoConfigureDevicesForMode(mode, { force: false, persist });
+    const setupState = evaluateSetupState();
+    if (setupState.hasBlockingIssue) {
+      setupGuideHiddenByUser = false;
+    }
+    renderSetupGuide();
 
     if (persist) {
       fetch(`${API}/config`, {
@@ -694,6 +1145,14 @@
         appendOutputTranscript(data.text, data.time, data.channel || 'outgoing');
         break;
 
+      case 'turn_complete': {
+        const ch = data.channel || 'outgoing';
+        cancelSameLangTimer(ch);
+        if (channelState[ch]) channelState[ch].inSameLangPassThrough = false;
+        finalizeEntry(ch);
+        break;
+      }
+
       case 'audio_level':
         handleAudioLevel(data.channel || 'outgoing', data.source, data.level);
         break;
@@ -714,12 +1173,20 @@
       if (source === 'input') {
         setMeter(outgoingInputMeter, outgoingInputMeterVal, level);
       } else {
+        if (level > 0.001) {
+          cancelSameLangTimer('outgoing');
+          channelState.outgoing.inSameLangPassThrough = false;
+        }
         setMeter(outgoingOutputMeter, outgoingOutputMeterVal, level);
       }
     } else if (channel === 'incoming') {
       if (source === 'input') {
         setMeter(incomingInputMeter, incomingInputMeterVal, level);
       } else {
+        if (level > 0.001) {
+          cancelSameLangTimer('incoming');
+          channelState.incoming.inSameLangPassThrough = false;
+        }
         setMeter(incomingOutputMeter, incomingOutputMeterVal, level);
       }
     }
@@ -727,34 +1194,100 @@
 
   // ── Status Handling ─────────────────────────────────────
 
+  function getActiveChannels() {
+    if (currentMode === 'outgoing') return ['outgoing'];
+    if (currentMode === 'incoming') return ['incoming'];
+    return ['outgoing', 'incoming'];
+  }
+
+  function updateDerivedStatusBadge(fallbackDetail) {
+    const active = getActiveChannels();
+    const states = active.map(ch => channelStates[ch] || 'stopped');
+    statusBadge.className = 'status-badge';
+
+    if (states.some(s => s === 'connected')) {
+      statusBadge.classList.add('live');
+      const incomingStandby = active.includes('incoming') && channelStates.incoming === 'standby';
+      statusText.textContent = incomingStandby ? 'LIVE · Incoming Standby' : 'LIVE';
+      statusBadge.title = fallbackDetail || '';
+      isStreaming = true;
+      setLanguageSelectorsDisabled(true);
+      updateStartStopBtn();
+      startTimer();
+      showModelBadge(true);
+    } else if (states.length > 0 && states.every(s => s === 'standby')) {
+      statusBadge.classList.add('standby');
+      statusText.textContent = 'STANDBY';
+      statusBadge.title = fallbackDetail || 'Standby — waiting for audio...';
+      isStreaming = true;
+      setLanguageSelectorsDisabled(true);
+      updateStartStopBtn();
+      startTimer();
+      showModelBadge(true);
+    } else if (states.some(s => s === 'reconnecting')) {
+      statusBadge.classList.add('connecting');
+      statusText.textContent = 'Reconnecting...';
+      statusBadge.title = fallbackDetail || '';
+      isStreaming = true;
+      setLanguageSelectorsDisabled(true);
+      updateStartStopBtn();
+      startTimer();
+    } else if (states.some(s => s === 'refreshing')) {
+      statusBadge.classList.add('connecting');
+      statusText.textContent = 'Refreshing...';
+      statusBadge.title = fallbackDetail || '';
+      isStreaming = true;
+      setLanguageSelectorsDisabled(true);
+      updateStartStopBtn();
+      startTimer();
+    } else if (states.some(s => s === 'connecting')) {
+      statusBadge.classList.add('connecting');
+      statusText.textContent = 'Connecting...';
+      statusBadge.title = fallbackDetail || '';
+      showModelBadge(false);
+      setLanguageSelectorsDisabled(true);
+    }
+  }
+
   function handleStatusChange(state, detail, channel) {
-    // For per-channel status updates, log errors if significant
     if (channel && channel !== 'all') {
-      if (state === 'error') {
+      if (channel === 'outgoing' || channel === 'incoming') {
+        channelStates[channel] = state;
+        if (state === 'error') {
+          renderErrorMessage(`[${channel.toUpperCase()}] ${detail}`);
+        } else {
+          updateDerivedStatusBadge(detail);
+        }
+      } else if (state === 'error') {
         renderErrorMessage(`[${channel.toUpperCase()}] ${detail}`);
       }
       return;
     }
 
+    const active = getActiveChannels();
     statusBadge.className = 'status-badge';
     switch (state) {
       case 'connecting':
+        active.forEach(ch => { channelStates[ch] = 'connecting'; });
         statusBadge.classList.add('connecting');
         statusText.textContent = 'Connecting...';
         showModelBadge(false);
         setLanguageSelectorsDisabled(true);
         break;
       case 'connected':
-        statusBadge.classList.add('live');
-        statusText.textContent = 'LIVE';
-        isStreaming = true;
-        setLanguageSelectorsDisabled(true);
-        updateStartStopBtn();
-        startTimer();
-        showModelBadge(true);
+        active.forEach(ch => {
+          if (channelStates[ch] !== 'standby') channelStates[ch] = 'connected';
+        });
+        updateDerivedStatusBadge(detail);
+        break;
+      case 'standby':
+        active.forEach(ch => { channelStates[ch] = 'standby'; });
+        updateDerivedStatusBadge(detail);
         break;
       case 'disconnected':
       case 'stopped':
+        channelStates.outgoing = 'stopped';
+        channelStates.incoming = 'stopped';
         statusText.textContent = 'Ready';
         isStreaming = false;
         setLanguageSelectorsDisabled(false);
@@ -763,8 +1296,11 @@
         resetMeters();
         finalizeAllEntries();
         showModelBadge(false);
+        renderSetupGuide();
         break;
       case 'error':
+        channelStates.outgoing = 'error';
+        channelStates.incoming = 'error';
         statusBadge.classList.add('error');
         statusText.textContent = detail && detail.includes('exhausted') ? 'Quota Exceeded' : 'Error';
         statusBadge.title = detail || 'An error occurred';
@@ -775,6 +1311,7 @@
         resetMeters();
         showModelBadge(false);
         renderErrorMessage(detail || 'Connection error');
+        renderSetupGuide();
         break;
     }
   }
@@ -803,6 +1340,7 @@
   // ── Session Timer ───────────────────────────────────────────────
 
   function startTimer() {
+    if (timerInterval) return;
     sessionStartTime = Date.now();
     timerInterval = setInterval(() => {
       const elapsed = Math.floor((Date.now() - sessionStartTime) / 1000);
@@ -1031,6 +1569,7 @@
         </div>
       `;
       transcriptFeed.appendChild(state.currentEntryEl);
+      renderSetupGuide();
       state.currentText = '';
       state.currentOutputText = '';
 
@@ -1051,10 +1590,47 @@
     entry.dataset.rawSource = state.currentText;
 
     if (serverLang) {
+      state.lastSourceLang = serverLang;
       const srcTag = `[${serverLang.toUpperCase()}]:`;
       entry.dataset.srcTag = srcTag;
       const labelEl = entry.querySelector('.transcript-source .label');
       if (labelEl) labelEl.textContent = srcTag;
+    }
+
+    if (!echoTargetLanguage) {
+      const targetLang = getTargetLanguageForChannel(channel);
+      const effectiveLang = serverLang || state.lastSourceLang;
+      if (isKnownDifferentLanguage(effectiveLang, targetLang)) {
+        state.inSameLangPassThrough = false;
+        cancelSameLangTimer(channel);
+      } else if (isSameLanguage(effectiveLang, targetLang)) {
+        state.inSameLangPassThrough = true;
+        cancelSameLangTimer(channel);
+      }
+
+      if (state.inSameLangPassThrough) {
+        state.currentOutputText = state.currentText;
+        entry.dataset.rawTranslation = state.currentText;
+        entry.dataset.mirroredSameLang = 'true';
+      } else if ((!effectiveLang || effectiveLang.toLowerCase() === 'auto') && !entry.dataset.rawTranslation) {
+        if (!state.sameLangTimer) {
+          const capturedEntry = entry;
+          state.sameLangTimer = setTimeout(() => {
+            state.sameLangTimer = null;
+            if (
+              state.currentEntryEl === capturedEntry &&
+              !capturedEntry.dataset.rawTranslation &&
+              capturedEntry.dataset.rawSource
+            ) {
+              state.inSameLangPassThrough = true;
+              state.currentOutputText = capturedEntry.dataset.rawSource;
+              capturedEntry.dataset.rawTranslation = capturedEntry.dataset.rawSource;
+              capturedEntry.dataset.mirroredSameLang = 'true';
+              renderEntryText(capturedEntry);
+            }
+          }, SAME_LANGUAGE_FALLBACK_MS);
+        }
+      }
     }
 
     renderEntryText(entry);
@@ -1076,6 +1652,14 @@
     const entry = ensureCurrentEntry(channel, timestamp);
     if (!entry) return;
     const state = channelState[channel];
+    cancelSameLangTimer(channel);
+    state.inSameLangPassThrough = false;
+
+    if (entry.dataset.mirroredSameLang === 'true') {
+      state.currentOutputText = '';
+      delete entry.dataset.mirroredSameLang;
+    }
+
     state.currentOutputText += text;
     entry.dataset.rawTranslation = state.currentOutputText;
 
@@ -1093,19 +1677,25 @@
     saveTranscriptsToServer();
     updateScrollButtonsVisibility();
 
-    if (text.trimEnd().match(/[.?!]$/)) {
+    if (
+      endsWithSentenceTerminator(state.currentOutputText) &&
+      (!state.currentText || endsWithSentenceTerminator(state.currentText))
+    ) {
       finalizeEntry(channel);
     }
   }
 
   function finalizeEntry(channel) {
     const state = channelState[channel];
+    cancelSameLangTimer(channel);
     if (state && state.currentEntryEl) {
       const cursor = state.currentEntryEl.querySelector('.typing-cursor');
       if (cursor) cursor.remove();
       state.currentEntryEl = null;
       state.currentText = '';
       state.currentOutputText = '';
+      state.inSameLangPassThrough = false;
+      state.lastSourceLang = null;
       saveTranscriptsToServer();
       updateScrollButtonsVisibility();
     }
@@ -1117,6 +1707,8 @@
   }
 
   function clearTranscriptUI() {
+    cancelSameLangTimer('outgoing');
+    cancelSameLangTimer('incoming');
     transcriptFeed.innerHTML = `
       <div class="transcript-placeholder">
         <span class="placeholder-icon">🎧</span>
@@ -1124,16 +1716,25 @@
         <p class="placeholder-sub">Audio will play through your selected output devices.</p>
       </div>
     `;
-    channelState.outgoing = { currentText: '', currentOutputText: '', currentEntryEl: null };
-    channelState.incoming = { currentText: '', currentOutputText: '', currentEntryEl: null };
+    channelState.outgoing = {
+      currentText: '',
+      currentOutputText: '',
+      currentEntryEl: null,
+      sameLangTimer: null,
+      inSameLangPassThrough: false,
+      lastSourceLang: null,
+    };
+    channelState.incoming = {
+      currentText: '',
+      currentOutputText: '',
+      currentEntryEl: null,
+      sameLangTimer: null,
+      inSameLangPassThrough: false,
+      lastSourceLang: null,
+    };
     entryCount = 0;
+    renderSetupGuide();
     updateScrollButtonsVisibility();
-  }
-
-  function maybeAutoScroll() {
-    if (autoScroll.checked) {
-      transcriptFeed.scrollTop = transcriptFeed.scrollHeight;
-    }
   }
 
   function renderErrorMessage(msg) {
@@ -1333,7 +1934,9 @@
   }
 
   async function saveSettings() {
-    const body = {};
+    const body = {
+      echo_target_language: echoTargetLanguageInput ? Boolean(echoTargetLanguageInput.checked) : false,
+    };
     if (apiKeyInput.value.trim()) {
       body.api_key = apiKeyInput.value.trim();
     }
@@ -1360,35 +1963,41 @@
 
   async function testConnection() {
     btnTestConnection.textContent = '⏳ Testing...';
+    btnTestConnection.disabled = true;
     try {
-      if (apiKeyInput.value.trim()) {
+      const enteredKey = apiKeyInput.value.trim();
+      if (enteredKey) {
         await fetch(`${API}/config`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ api_key: apiKeyInput.value.trim() }),
+          body: JSON.stringify({ api_key: enteredKey }),
         });
       }
-      const res = await fetch(`${API}/status`);
-      const configRes = await fetch(`${API}/config`);
-      const configData = await configRes.json();
-      if (res.ok && configData.has_api_key) {
-        btnTestConnection.textContent = '✅ Connected';
+      const res = await fetch(`${API}/test-connection`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ api_key: enteredKey || undefined }),
+      });
+      const data = await res.json();
+      if (res.ok && data.status === 'ok') {
+        hasApiKey = true;
+        btnTestConnection.textContent = `✅ Connected (${data.latency_ms}ms)`;
         showModelBadge(true);
-        apiKeyStatus.textContent = 'API Key configured';
+        apiKeyStatus.textContent = `Gemini Live API verified (${data.model_id || DEFAULT_MODEL_ID})`;
         apiKeyStatus.className = 'setting-hint valid';
-        if (configData.api_key_masked) {
-          apiKeyInput.value = '';
-          apiKeyInput.placeholder = configData.api_key_masked;
-        }
+        await loadConfig();
       } else {
-        btnTestConnection.textContent = '❌ Key Missing';
-        apiKeyStatus.textContent = '⚠️ No API Key set';
+        btnTestConnection.textContent = '❌ Failed';
+        apiKeyStatus.textContent = `❌ ${data.detail || 'Connection failed'}`;
         apiKeyStatus.className = 'setting-hint invalid';
+        renderSetupGuide();
       }
     } catch (e) {
       btnTestConnection.textContent = '❌ Failed';
       apiKeyStatus.textContent = '❌ Connection failed';
       apiKeyStatus.className = 'setting-hint invalid';
+    } finally {
+      btnTestConnection.disabled = false;
     }
     setTimeout(() => {
       btnTestConnection.textContent = '🔄 Test Connection';
@@ -1425,6 +2034,7 @@
           }
         }),
       });
+      renderSetupGuide();
     });
     outgoingOutputDevice.addEventListener('change', async () => {
       const opt = outgoingOutputDevice.options[outgoingOutputDevice.selectedIndex];
@@ -1438,6 +2048,7 @@
           }
         }),
       });
+      renderSetupGuide();
     });
 
     // Incoming device changes
@@ -1453,6 +2064,7 @@
           }
         }),
       });
+      renderSetupGuide();
     });
     incomingOutputDevice.addEventListener('change', async () => {
       const opt = incomingOutputDevice.options[incomingOutputDevice.selectedIndex];
@@ -1466,7 +2078,44 @@
           }
         }),
       });
+      renderSetupGuide();
     });
+
+    // Setup guide toggle & action buttons
+    if (btnToggleSetupGuide) {
+      btnToggleSetupGuide.addEventListener('click', () => {
+        setupGuideHiddenByUser = !setupGuideHiddenByUser;
+        renderSetupGuide();
+      });
+    }
+    if (setupGuide) {
+      setupGuide.addEventListener('click', async (e) => {
+        const btn = e.target.closest('[data-setup-action]');
+        if (!btn) return;
+        const action = btn.dataset.setupAction;
+        const target = btn.dataset.setupTarget;
+        if (action === 'open_settings') {
+          await openSettings();
+        } else if (action === 'auto_fix') {
+          autoConfigureDevicesForMode(currentMode, { force: true, persist: true });
+          renderSetupGuide();
+        } else if (action === 'refresh_devices') {
+          btn.disabled = true;
+          try {
+            await loadDevices();
+            autoConfigureDevicesForMode(currentMode, { force: false, persist: true });
+            renderSetupGuide();
+          } finally {
+            btn.disabled = false;
+          }
+        } else if (action === 'open_external' && target) {
+          await openExternalTarget(target);
+        } else if (action === 'hide_guide') {
+          setupGuideHiddenByUser = true;
+          renderSetupGuide();
+        }
+      });
+    }
 
     // Test sound buttons
     btnTestOutgoing.addEventListener('click', async () => {

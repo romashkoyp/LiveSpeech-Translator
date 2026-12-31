@@ -1,7 +1,7 @@
 @echo off
 title Building LiveSpeech Translator Executable...
 echo =======================================================
-echo   LiveSpeech Translator | Building Standalone Executable (.exe)
+echo   LiveSpeech Translator ^| Building Standalone Executable (.exe)
 echo =======================================================
 echo.
 

@@ -492,6 +492,70 @@ class AudioManager:
 
         return None
 
+    @staticmethod
+    def is_stereo_mixer(name: str) -> bool:
+        nl = (name or "").lower()
+        return "стерео микшер" in nl or "stereo mix" in nl or "stereo mixer" in nl
+
+    @staticmethod
+    def is_hifi_cable(name: str) -> bool:
+        nl = (name or "").lower()
+        return ("hi-fi" in nl or "hifi" in nl) and "cable" in nl
+
+    @staticmethod
+    def is_cable(name: str) -> bool:
+        nl = (name or "").lower()
+        return "cable" in nl or "vb-audio" in nl
+
+    @classmethod
+    def is_vb_cable(cls, name: str) -> bool:
+        return cls.is_cable(name) and not cls.is_hifi_cable(name)
+
+    def _find_vb_cable_output(self, outputs: list[dict]) -> dict | None:
+        for d in outputs:
+            nl = d["name"].lower()
+            if ("cable input" in nl or "virtual cable" in nl) and not self.is_hifi_cable(d["name"]):
+                return d
+        for d in outputs:
+            if self.is_vb_cable(d["name"]):
+                return d
+        return None
+
+    def _find_hifi_cable_input(self, inputs: list[dict]) -> dict | None:
+        for d in inputs:
+            if self.is_hifi_cable(d["name"]):
+                return d
+        return None
+
+    def get_device_diagnostics(self, inputs: list[dict] = None, outputs: list[dict] = None) -> dict:
+        """Inspect installed audio devices and virtual cables required by each mode."""
+        if inputs is None:
+            inputs = self.list_input_devices()
+        if outputs is None:
+            outputs = self.list_output_devices()
+
+        vb_out = self._find_vb_cable_output(outputs)
+        hifi_in = self._find_hifi_cable_input(inputs)
+        has_mic = any(
+            not self.is_cable(d["name"]) and not self.is_stereo_mixer(d["name"])
+            for d in inputs
+        )
+        has_headphones = any(
+            not self.is_cable(d["name"]) and not self.is_stereo_mixer(d["name"])
+            for d in outputs
+        )
+
+        return {
+            "has_vb_cable": vb_out is not None,
+            "vb_cable_output_index": vb_out["index"] if vb_out else None,
+            "vb_cable_output_name": vb_out["name"] if vb_out else None,
+            "has_hifi_cable": hifi_in is not None,
+            "hifi_cable_input_index": hifi_in["index"] if hifi_in else None,
+            "hifi_cable_input_name": hifi_in["name"] if hifi_in else None,
+            "has_mic": has_mic,
+            "has_headphones": has_headphones,
+        }
+
     def get_suggested_devices(self, inputs: list[dict] = None, outputs: list[dict] = None) -> dict[str, int | None]:
         """Auto-detect optimal device assignments without redundant device enumerations."""
         if inputs is None:
@@ -502,56 +566,33 @@ class AudioManager:
         def_in = self.get_default_input_index()
         def_out = self.get_default_output_index()
 
-        def is_stereo_mixer(name: str) -> bool:
-            nl = (name or "").lower()
-            return "стерео микшер" in nl or "stereo mix" in nl or "stereo mixer" in nl
-
-        def is_cable(name: str) -> bool:
-            nl = (name or "").lower()
-            return "cable" in nl or "vb-audio" in nl
-
         out_in_idx = None
         in_indices = {d["index"]: d["name"] for d in inputs}
 
-        if def_in in in_indices and not is_cable(in_indices[def_in]) and not is_stereo_mixer(in_indices[def_in]):
+        if def_in in in_indices and not self.is_cable(in_indices[def_in]) and not self.is_stereo_mixer(in_indices[def_in]):
             out_in_idx = def_in
         else:
             for d in inputs:
                 nl = d["name"].lower()
-                if any(w in nl for w in ("mic", "микрофон", "array", "headset", "headphone")) and not is_cable(d["name"]) and not is_stereo_mixer(d["name"]):
+                if any(w in nl for w in ("mic", "микрофон", "array", "headset", "headphone")) and not self.is_cable(d["name"]) and not self.is_stereo_mixer(d["name"]):
                     out_in_idx = d["index"]
                     break
             if out_in_idx is None:
                 for d in inputs:
-                    if not is_cable(d["name"]) and not is_stereo_mixer(d["name"]):
+                    if not self.is_cable(d["name"]) and not self.is_stereo_mixer(d["name"]):
                         out_in_idx = d["index"]
                         break
             if out_in_idx is None and inputs:
                 out_in_idx = inputs[0]["index"]
 
-        out_out_idx = None
-        for d in outputs:
-            name_lower = d["name"].lower()
-            if ("cable input" in name_lower or "virtual cable" in name_lower) and "hi-fi" not in name_lower and "hifi" not in name_lower:
-                out_out_idx = d["index"]
-                break
-        if out_out_idx is None:
-            for d in outputs:
-                if "cable" in d["name"].lower() and "hi-fi" not in d["name"].lower() and "hifi" not in d["name"].lower():
-                    out_out_idx = d["index"]
-                    break
-        if out_out_idx is None and outputs:
-            out_out_idx = outputs[0]["index"]
+        vb_out = self._find_vb_cable_output(outputs)
+        out_out_idx = vb_out["index"] if vb_out else (outputs[0]["index"] if outputs else None)
 
-        inc_in_idx = None
-        for d in inputs:
-            name_lower = d["name"].lower()
-            if ("hi-fi" in name_lower or "hifi" in name_lower) and "cable" in name_lower:
-                inc_in_idx = d["index"]
-                break
+        hifi_in = self._find_hifi_cable_input(inputs)
+        inc_in_idx = hifi_in["index"] if hifi_in else None
         if inc_in_idx is None:
             for d in inputs:
-                if is_cable(d["name"]) and d["index"] != out_in_idx:
+                if self.is_cable(d["name"]) and d["index"] != out_in_idx:
                     inc_in_idx = d["index"]
                     break
         if inc_in_idx is None and inputs:
@@ -559,17 +600,17 @@ class AudioManager:
 
         inc_out_idx = None
         out_indices = {d["index"]: d["name"] for d in outputs}
-        if def_out in out_indices and not is_cable(out_indices[def_out]) and not is_stereo_mixer(out_indices[def_out]):
+        if def_out in out_indices and not self.is_cable(out_indices[def_out]) and not self.is_stereo_mixer(out_indices[def_out]):
             inc_out_idx = def_out
         else:
             for d in outputs:
                 name_lower = d["name"].lower()
-                if any(w in name_lower for w in ("speaker", "headphone", "headset", "динамик", "наушник", "realtek")) and not is_cable(d["name"]) and not is_stereo_mixer(d["name"]):
+                if any(w in name_lower for w in ("speaker", "headphone", "headset", "динамик", "наушник", "realtek")) and not self.is_cable(d["name"]) and not self.is_stereo_mixer(d["name"]):
                     inc_out_idx = d["index"]
                     break
             if inc_out_idx is None:
                 for d in outputs:
-                    if not is_cable(d["name"]) and not is_stereo_mixer(d["name"]):
+                    if not self.is_cable(d["name"]) and not self.is_stereo_mixer(d["name"]):
                         inc_out_idx = d["index"]
                         break
             if inc_out_idx is None and outputs:

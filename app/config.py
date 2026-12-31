@@ -104,10 +104,22 @@ SUPPORTED_LANGUAGES = [
     {"code": "tr", "name": "Turkish", "flag": "🇹🇷"},
     {"code": "uk", "name": "Ukrainian", "flag": "🇺🇦"},
     {"code": "ur", "name": "Urdu", "flag": "🇵🇰"},
-    {"code": "uz", "name": "Uzbek", "flag": "UZ"},
+    {"code": "uz", "name": "Uzbek", "flag": "🇺🇿"},
     {"code": "vi", "name": "Vietnamese", "flag": "🇻🇳"},
     {"code": "zu", "name": "Zulu", "flag": "🇿🇦"},
 ]
+
+DEFAULT_MODEL_ID = "gemini-4-live-translate"
+LEGACY_MODEL_ID = "gemini-3.5-live-translate-preview"
+
+
+def normalize_model_id(model_id: str | None) -> str:
+    """Normalize model ID, migrating legacy preview ID to DEFAULT_MODEL_ID."""
+    trimmed = (model_id or "").strip()
+    if not trimmed or trimmed == LEGACY_MODEL_ID:
+        return DEFAULT_MODEL_ID
+    return trimmed
+
 
 CHANNEL_DEFAULTS = {
     "enabled": True,
@@ -120,12 +132,12 @@ CHANNEL_DEFAULTS = {
 
 DEFAULTS = {
     "api_key": "",
-    "model_id": "gemini-3.5-live-translate-preview",
+    "model_id": DEFAULT_MODEL_ID,
     "mode": "bidirectional",
     "rate_in": 16000,
     "rate_out": 24000,
     "chunk_size": 640,  # 40ms @ 16kHz for low latency
-    "echo_target_language": True,
+    "echo_target_language": False,
     "outgoing": {
         **CHANNEL_DEFAULTS,
         "target_language": "en",
@@ -205,8 +217,8 @@ def load_config() -> dict:
                 if "mode" not in stored:
                     config["mode"] = "outgoing"
 
-        if not config.get("model_id"):
-            config["model_id"] = "gemini-3.5-live-translate-preview"
+        config["model_id"] = normalize_model_id(config.get("model_id"))
+        config["echo_target_language"] = bool(config.get("echo_target_language", False))
         if config.get("mode") not in ("bidirectional", "outgoing", "incoming"):
             config["mode"] = "bidirectional"
 
@@ -235,7 +247,7 @@ def save_config(config: dict) -> None:
     for k in ("api_key", "model_id", "mode", "rate_in", "rate_out",
               "chunk_size", "echo_target_language"):
         if k in config:
-            to_save[k] = config[k]
+            to_save[k] = normalize_model_id(config[k]) if k == "model_id" else config[k]
 
     for ch in ("outgoing", "incoming"):
         if ch in config and isinstance(config[ch], dict):

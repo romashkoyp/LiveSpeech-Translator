@@ -28,7 +28,7 @@
     </div>
     <div class="status-center">
       <span class="metric" id="metricModel" title="Active Model" style="display: none;">Model:
-        gemini-3.5-live-translate</span>
+        gemini-4-live-translate</span>
       <span class="metric-separator" id="modelSeparator" style="display: none;">│</span>
       <span class="metric" id="metricSession" title="Session Time">Session: 00:00:00</span>
     </div>
@@ -181,9 +181,11 @@
           <span class="transcript-header-title">Transcript</span>
         </div>
         <div class="transcript-header-right">
+          <button class="btn-transcript-action" id="btnToggleSetupGuide" title="Show/hide setup checklist">📋 Setup</button>
           <button class="btn-transcript-action" id="btnMaximizeTranscript" title="Maximize transcript view">🗖</button>
         </div>
       </div>
+      <div class="setup-guide hidden" id="setupGuide"></div>
       <div class="transcript-feed" id="transcriptFeed">
         <div class="transcript-placeholder">
           <span class="placeholder-icon">🎧</span>
@@ -240,8 +242,15 @@
         </div>
         <div class="setting-group">
           <label class="setting-label">Model</label>
-          <input type="text" class="setting-input" id="modelInput" value="gemini-3.5-live-translate-preview" readonly>
+          <input type="text" class="setting-input" id="modelInput" value="gemini-4-live-translate" readonly>
           <span class="setting-hint">Ultra-low latency streaming audio & subtitle translation</span>
+        </div>
+        <div class="setting-group">
+          <label class="setting-checkbox-row" for="echoTargetLanguageInput">
+            <input type="checkbox" id="echoTargetLanguageInput">
+            <span class="setting-label">Echo speech already in target language</span>
+          </label>
+          <span class="setting-hint">Off by default to reduce API audio output cost and avoid noise echo artifacts. When off, same-language speech is mirrored in the transcript feed.</span>
         </div>
       </div>
       <div class="modal-footer">

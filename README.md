@@ -4,7 +4,7 @@
 
 # LiveSpeech Translator
 
-Real-time voice-to-voice translation and live subtitles desktop application powered by **Google Gemini Live API (`gemini-3.5-live-translate-preview`)**.
+Real-time voice-to-voice translation and live subtitles desktop application powered by **Google Gemini Live API (`gemini-4-live-translate`)**.
 
 Translate meetings, voice calls, presentations, and streams in real time with zero subscription fees.
 
@@ -21,6 +21,9 @@ Translate meetings, voice calls, presentations, and streams in real time with ze
 - 🔍 **Searchable Languages (80+)**: Instant search and selection across 80+ supported languages.
 - 🤖 **Automatic Language Detection**: Dynamically recognizes the speaker's language in real time.
 - 💬 **Live Subtitles & Transcripts**: Color-coded speaker tags with live keyword search and highlighting.
+- 🧭 **Smart Mode Auto-Configuration & Inline Setup Guide**: Automatically assigns your microphone, headphones, and virtual cables per mode, checks for missing drivers or routing issues, and shows a step-by-step checklist (with 1-click Windows Volume Mixer and driver download shortcuts) inside the main window before streaming starts.
+- 💤 **Smart Silence Gating & Proactive Standby**: Skips uploading digital silence on the incoming virtual-cable channel, enters clean WebSocket standby during long pauses to avoid idle timeouts, and defaults `echo_target_language` to off (configurable in Settings) with automatic same-language transcript mirroring.
+- 🔌 **Live Connection Verification**: The Settings `Test Connection` button performs a real Gemini Live WebSocket handshake and reports connection latency.
 - 📄 **1-Click TXT Export**: Save full transcripts with clean timestamps (`HH:MM:SS`) and speaker tags.
 - 📦 **Standalone Windows App**: Ready-to-use portable `.exe` with no complex setup needed.
 
@@ -55,7 +58,7 @@ To route audio between LiveSpeech Translator and meeting apps (like Zoom or Team
 ### Step 3: Choose Your Mode & Start Translating
 
 1. Select your desired mode on the top bar (`🎧 Incoming`, `🎙️ Outgoing` or `⇄ Bidirectional`).
-2. Select your input/output audio devices according to the mode diagrams below.
+2. LiveSpeech Translator automatically configures its own audio inputs and outputs for the selected mode and shows any remaining required steps (API key, missing virtual drivers, or meeting app/browser routing) in the main transcript panel.
 3. Click **`▶ START STREAMING`**.
 
 ---
@@ -223,6 +226,9 @@ pip install fastapi uvicorn pywebview google-genai pyaudio numpy pydantic pyinst
 
 # 2. Run application
 python main.py
+
+# 3. Run unit tests
+python -m pytest
 ```
 
 ### Option 3: Build Standalone Executable (.exe)
@@ -243,7 +249,7 @@ The resulting executable will be in `dist\LiveSpeech-Translator.exe`.
 
 ## 🛠️ Technical Specifications
 
-- **AI Translation Model**: `gemini-3.5-live-translate-preview` via Google GenAI Live WebSocket API
+- **AI Translation Model**: `gemini-4-live-translate` via Google GenAI Live WebSocket API (with `echo_target_language=False` default and automatic incoming digital-silence gating / proactive standby)
 - **Input Audio Capture**: 16,000 Hz, 16-bit Mono Linear PCM
 - **Output Audio Playback**: 24,000 Hz, 16-bit Linear PCM direct hardware stream
 - **Desktop Runtime**: Microsoft Edge WebView2 via PyWebView

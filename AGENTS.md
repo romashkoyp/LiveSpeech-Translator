@@ -16,7 +16,8 @@
   - `app/server.py` — Internal FastAPI application: lifespan management, REST API endpoints (`/api/devices`, `/api/config`, `/api/session/start`, `/api/session/stop`, `/api/transcript`), WebSocket broadcast hub (`/ws/live`), automatic language detection, and background idle audio VU meter monitor
   - `app/window_manager.py` — PyWebView window lifecycle manager (window size: 960x720, minimum: 840x600, Edge Chromium runtime)
   - `app/audio_manager.py` — Low-level audio engine via PyAudio (PortAudio): hardware enumeration, CP1251 encoding fix for Windows devices, RMS/VU level calculation, test chime playback, and `AudioTrack` channel management (capture streams, preview streams, and threaded playback queues)
-  - `app/gemini_live.py` — Google Gemini Live API translation client using `google-genai` SDK (`gemini-3.5-live-translate-preview`): handles bidirectional streaming sessions, PCM 16 kHz audio upstreaming, PCM 24 kHz audio downstreaming, transcript events, session resumption handles, and automatic reconnect/GoAway recovery
+  - `app/audio_stream_gate.py` — 3-stage digital-silence gate and proactive WebSocket standby state machine for incoming virtual-cable audio (leaves unmuted outgoing microphone audio ungated)
+  - `app/gemini_live.py` — Google Gemini Live API translation client using `google-genai` SDK (`gemini-4-live-translate`): handles bidirectional streaming sessions, PCM 16 kHz audio upstreaming, PCM 24 kHz audio downstreaming, `audio_stream_end` flushing, proactive standby, safety/refusal filtering, transcript events, session resumption handles, and automatic reconnect/GoAway recovery
   - `app/config.py` — Configuration and persistence layer: loads/saves `config.json` (with backward compatibility for flat config schemas), manages `transcripts.json`, and defines supported languages (80+ languages)
 - `app/static/` — Frontend assets served by FastAPI:
   - `app/static/index.html` — Single-page dashboard UI (status bar, mode selector, outgoing/incoming channel cards, VU meters, language search comboboxes, live transcript feed, settings modal)
@@ -83,8 +84,9 @@ LiveSpeech-Translator/
 ├── app/                         # Core application package
 │   ├── __init__.py              # Package marker
 │   ├── audio_manager.py         # PyAudio hardware capture, playback tracks, and VU meter calculations
+│   ├── audio_stream_gate.py     # Digital-silence gating & proactive standby state machine (incoming channel)
 │   ├── config.py                # Configuration loader, defaults, language lists, and file persistence
-│   ├── gemini_live.py           # Gemini 3.5 Live WebSocket translation client & session manager
+│   ├── gemini_live.py           # Gemini 4 Live WebSocket translation client & session manager
 │   ├── server.py                # FastAPI REST endpoints, WebSocket event hub, and idle audio monitor
 │   ├── window_manager.py        # PyWebView desktop window creation and event loop wrapper
 │   └── static/                  # Web dashboard UI assets
