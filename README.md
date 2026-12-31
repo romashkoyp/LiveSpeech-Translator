@@ -8,6 +8,8 @@ Real-time voice-to-voice translation and live subtitles desktop application powe
 
 Translate meetings, voice calls, presentations, and streams in real time with zero subscription fees.
 
+> **Download for Windows:** Grab the latest portable `LiveSpeech-Translator.exe` from [GitHub Releases](https://github.com/romashkoyp/LiveSpeech-Translator/releases/latest) and run it directly — no installation needed.
+
 ---
 
 ## 🌟 Key Features
@@ -210,15 +212,7 @@ Export Date: 01.09.2026 14:00:00
 
 ## 💻 Developer & Build Guide
 
-### Option 1: Run from Standalone Binary (.exe)
-
-Directly run the compiled executable:
-
-```bash
-dist\LiveSpeech-Translator.exe
-```
-
-### Option 2: Run from Python Source
+### Option 1: Run from Python Source
 
 ```bash
 # 1. Install dependencies
@@ -231,7 +225,7 @@ python main.py
 python -m pytest
 ```
 
-### Option 3: Build Standalone Executable (.exe)
+### Option 2: Build Standalone Executable (.exe)
 
 Run the build script or use PyInstaller:
 
